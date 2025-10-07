@@ -120,7 +120,7 @@
 
     - name: Enable linger for user if not already enabled
       ansible.builtin.command: "loginctl enable-linger {{ target_user }}"
-      when: loginctl_show.stdout is not search('^Linger=yes') and linger_systemd
+      when: (loginctl_show.stdout is not search('^Linger=yes')) and linger_systemd
       changed_when: loginctl_show.stdout is not search('^Linger=yes')
 
     - name: Reload user systemd user manager
