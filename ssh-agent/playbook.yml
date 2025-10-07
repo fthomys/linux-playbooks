@@ -1,0 +1,144 @@
+---
+- name: Set up user-scoped ssh-agent with ksshaskpass
+  hosts: all
+  become: true
+  vars:
+    target_user: "{{ ansible_user_id }}"
+    linger_systemd: false
+  vars_prompt: []
+  gather_facts: true
+
+  pre_tasks:
+    - name: Get passwd entry for target user
+      ansible.builtin.getent:
+        database: passwd
+        key: "{{ target_user }}"
+      register: ge_passwd
+
+    - name: Set user facts (home, uid, gid)
+      ansible.builtin.set_fact:
+        user_home: "{{ ge_passwd.ansible_facts.getent_passwd[target_user][4] }}"
+        user_shell: "{{ ge_passwd.ansible_facts.getent_passwd[target_user][5] }}"
+        user_uid: "{{ ge_passwd.ansible_facts.getent_passwd[target_user][1] | int }}"
+        user_gid: "{{ ge_passwd.ansible_facts.getent_passwd[target_user][2] | int }}"
+      when: ge_passwd.ansible_facts.getent_passwd[target_user] is defined
+
+    - name: Fail if target user does not exist
+      ansible.builtin.fail:
+        msg: "User '{{ target_user }}' does not exist on the target system."
+      when: ge_passwd.ansible_facts.getent_passwd[target_user] is not defined
+
+  tasks:
+    - name: Ensure base directories exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: "{{ target_user }}"
+        group: "{{ user_gid }}"
+        mode: "0700"
+      loop:
+        - "{{ user_home }}/.ssh"
+        - "{{ user_home }}/.config"
+        - "{{ user_home }}/.config/systemd"
+        - "{{ user_home }}/.config/systemd/user"
+        - "{{ user_home }}/.config/environment.d"
+      when: user_home is defined
+
+    - name: Install ksshaskpass package (Arch Linux)
+      community.general.pacman:
+        name: ksshaskpass
+        state: present
+      when: ansible_facts['os_family'] == "Archlinux"
+
+    - name: Install ksshaskpass package (Debian/Ubuntu)
+      ansible.builtin.apt:
+        name: ksshaskpass
+        state: present
+        update_cache: true
+      when: ansible_facts['os_family'] == "Debian"
+
+    - name: Create ssh-agent systemd user service
+      ansible.builtin.copy:
+        dest: "{{ user_home }}/.config/systemd/user/ssh-agent.service"
+        owner: "{{ target_user }}"
+        group: "{{ user_gid }}"
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=SSH key agent
+
+          [Service]
+          Type=simple
+          Environment=SSH_AUTH_SOCK=%t/ssh-agent.socket
+          ExecStart=/usr/bin/ssh-agent -D -a $SSH_AUTH_SOCK
+
+          [Install]
+          WantedBy=default.target
+
+    - name: Create SSH_ASKPASS environment file
+      ansible.builtin.copy:
+        dest: "{{ user_home }}/.config/environment.d/ssh_askpass.conf"
+        owner: "{{ target_user }}"
+        group: "{{ user_gid }}"
+        mode: '0644'
+        content: |
+          SSH_ASKPASS='/usr/bin/ksshaskpass'
+          SSH_ASKPASS_REQUIRE=prefer
+
+    - name: Ensure ~/.ssh/config exists
+      ansible.builtin.file:
+        path: "{{ user_home }}/.ssh/config"
+        state: touch
+        owner: "{{ target_user }}"
+        group: "{{ user_gid }}"
+        mode: '0600'
+
+    - name: Add AddKeysToAgent yes to user ssh config
+      ansible.builtin.blockinfile:
+        path: "{{ user_home }}/.ssh/config"
+        owner: "{{ target_user }}"
+        group: "{{ user_gid }}"
+        mode: '0600'
+        marker: "# {mark} ANSIBLE MANAGED BLOCK - AddKeysToAgent"
+        block: |
+          Host *
+              AddKeysToAgent yes
+
+    - name: Enforce secure permissions on user ssh config
+      ansible.builtin.file:
+        path: "{{ user_home }}/.ssh/config"
+        state: file
+        owner: "{{ target_user }}"
+        group: "{{ user_gid }}"
+        mode: '0600'
+
+    - name: Check if service stays alive after logout
+      ansible.builtin.command: "loginctl show-user {{ target_user }}"
+      changed_when: false
+      when: linger_systemd
+      register: loginctl_show
+
+    - name: Enable linger for user if not already enabled
+      ansible.builtin.command: "loginctl enable-linger {{ target_user }}"
+      when: loginctl_show.stdout is not search('^Linger=yes') and linger_systemd
+      changed_when: loginctl_show.stdout is not search('^Linger=yes')
+
+    - name: Reload user systemd user manager
+      ansible.builtin.systemd:
+        daemon_reload: true
+        scope: user
+      become: true
+      become_user: "{{ target_user }}"
+      environment:
+        XDG_RUNTIME_DIR: "/run/user/{{ user_uid }}"
+
+    - name: Enable and start ssh-agent user service
+      ansible.builtin.systemd:
+        name: ssh-agent
+        enabled: true
+        state: started
+        scope: user
+      become: true
+      become_user: "{{ target_user }}"
+      environment:
+        XDG_RUNTIME_DIR: "/run/user/{{ user_uid }}"
